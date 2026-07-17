@@ -1,24 +1,33 @@
 import os
-# 仅使用单张 GPU（物理卡 4）
-os.environ["CUDA_VISIBLE_DEVICES"] = "4"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
-os.environ["HF_HUB_OFFLINE"] = "1"
+import sys
+from pathlib import Path
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import torch
 import pandas as pd
 import random
 from transformers import (
-    Qwen2Config,
-    Qwen2ForCausalLM,
-    Qwen2Tokenizer,
+    AutoModelForCausalLM,
+    AutoTokenizer,
     TrainingArguments,
     Trainer,
     TrainerCallback
 )
-from datasets import Dataset
+from datasets import Dataset, load_dataset
 import re
 import matplotlib.pyplot as plt
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from train.stage_1_utils import (
+    build_stage1_steps_from_gsm8k,
+    build_stage1_target,
+    extract_gsm8k_final_answer,
+    tokenize_prompt_target,
+)
 
 
 class LossLoggingCallback(TrainerCallback):
@@ -60,18 +69,25 @@ class GenerationCallback(TrainerCallback):
 
 
 
-MODEL_PATH = "/home/demo1/models/Qwen2.5-0.5B-Instruct"
-OUTPUT_DIR = "/public2/RenJinke/hanshankui/stage1_output"
+MODEL_NAME = os.environ.get("MODEL_NAME", "Qwen/Qwen2.5-0.5B-Instruct")
+OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/225010231/cot_stage1_output")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-BATCH_SIZE = 4
-GRAD_ACCUM = 2
-LEARNING_RATE = 1e-5
-EPOCHS = 2
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "4"))
+GRAD_ACCUM = int(os.environ.get("GRAD_ACCUM", "2"))
+LEARNING_RATE = float(os.environ.get("LEARNING_RATE", "1e-5"))
+EPOCHS = float(os.environ.get("EPOCHS", "2"))
+MAX_TRAIN_SAMPLES = int(os.environ.get("MAX_TRAIN_SAMPLES", "0"))
+USE_DEEPSPEED = os.environ.get("USE_DEEPSPEED", "").strip().lower() in {"1", "true", "yes", "on"}
+DEEPSPEED_CONFIG = os.environ.get("DEEPSPEED_CONFIG", str(PROJECT_ROOT / "ds_config_fp16.json"))
 
 
-df = pd.read_csv("/public2/RenJinke/hanshankui/qwen_cot_alpha_output/raw_cots_1200.csv")
-print(f"加载教师CoT数据，共 {len(df)} 条")
+print("加载 GSM8K 训练集...")
+dataset = load_dataset("gsm8k", "main", split="train")
+if MAX_TRAIN_SAMPLES > 0:
+    dataset = dataset.select(range(min(MAX_TRAIN_SAMPLES, len(dataset))))
+df = pd.DataFrame(dataset)
+print(f"加载 GSM8K 数据，共 {len(df)} 条")
 
 
 def split_cot_into_steps(cot: str) -> list:
@@ -93,7 +109,7 @@ def split_cot_into_steps(cot: str) -> list:
     return steps[:4]
 
 
-def build_stage1_sample(question, steps, used_keys_set, tokenizer):
+def build_stage1_sample(question, steps, final_answer, used_keys_set, tokenizer):
     shuffled = steps.copy()
     random.shuffle(shuffled)
     do_mask = random.random() < 0.7
@@ -122,17 +138,19 @@ Output the complete, correctly ordered reasoning chain (including any completed 
         add_generation_prompt=True
     )
 
-    target = "\n".join([f"[Step {i+1}] {s}" for i, s in enumerate(steps)]) + "\nAnswer:"
+    target = build_stage1_target(steps, final_answer, tokenizer.eos_token or "")
 
     key = (prompt, target)
     if key in used_keys_set:
-        return build_stage1_sample(question, steps, used_keys_set, tokenizer)
+        return build_stage1_sample(question, steps, final_answer, used_keys_set, tokenizer)
     used_keys_set.add(key)
     return {"prompt": prompt, "target": target}
 
 
-tokenizer = Qwen2Tokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
 tokenizer.padding_side = "right"
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
 
 
 train_df = df.sample(frac=0.9, random_state=42)
@@ -142,43 +160,38 @@ val_df = df.drop(train_df.index)
 used_keys_train = set()
 train_samples = []
 for _, row in train_df.iterrows():
-    steps = split_cot_into_steps(row['raw_cot'])
+    steps = build_stage1_steps_from_gsm8k(row["question"], row["answer"])
+    final_answer = extract_gsm8k_final_answer(row["answer"])
+    if steps is None or final_answer is None:
+        continue
     for _ in range(6):
-        sample = build_stage1_sample(row['question'], steps, used_keys_train, tokenizer)
+        sample = build_stage1_sample(row["question"], steps, final_answer, used_keys_train, tokenizer)
         train_samples.append(sample)
 
 # 生成验证样本
 used_keys_val = set()
 val_samples = []
 for _, row in val_df.iterrows():
-    steps = split_cot_into_steps(row['raw_cot'])
-    sample = build_stage1_sample(row['question'], steps, used_keys_val, tokenizer)
+    steps = build_stage1_steps_from_gsm8k(row["question"], row["answer"])
+    final_answer = extract_gsm8k_final_answer(row["answer"])
+    if steps is None or final_answer is None:
+        continue
+    sample = build_stage1_sample(row["question"], steps, final_answer, used_keys_val, tokenizer)
     val_samples.append(sample)
 
 print(f"训练样本数：{len(train_samples)}，验证样本数：{len(val_samples)}")
 
 def format_fn(example):
-    # 保留 prompt 和 target 列，不删除
-    text = example["prompt"] + example["target"]
-    tokenized = tokenizer(
-        text,
-        truncation=True,
-        max_length=2048,
-        padding=False,
-        return_attention_mask=True
-    )
-    tokenized["labels"] = tokenized["input_ids"].copy()
-    tokenized["prompt"] = example["prompt"]   # 保留 prompt 用于生成
-    return tokenized
+    return tokenize_prompt_target(example, tokenizer, max_length=2048)
 
-train_dataset = Dataset.from_list(train_samples).map(format_fn, remove_columns=[])  
+train_dataset = Dataset.from_list(train_samples).map(format_fn, remove_columns=[])
 val_dataset = Dataset.from_list(val_samples).map(format_fn, remove_columns=[])
-config = Qwen2Config.from_pretrained(MODEL_PATH, trust_remote_code=True)
-model = Qwen2ForCausalLM.from_pretrained(
-    MODEL_PATH,
-    config=config,
-    torch_dtype=torch.bfloat16,
-    trust_remote_code=True
+bf16_enabled = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+model_dtype = torch.bfloat16 if bf16_enabled else torch.float16 if torch.cuda.is_available() else torch.float32
+model = AutoModelForCausalLM.from_pretrained(
+    MODEL_NAME,
+    torch_dtype=model_dtype,
+    trust_remote_code=True,
 )
 model.use_cache = False
 model.gradient_checkpointing_enable()
@@ -267,13 +280,14 @@ training_args = TrainingArguments(
     logging_steps=5,
     save_strategy="epoch",
     eval_strategy="epoch",
-    fp16=False,
-    bf16=True,
+    fp16=torch.cuda.is_available() and not bf16_enabled,
+    bf16=bf16_enabled,
     report_to="none",
     load_best_model_at_end=True,
     metric_for_best_model="eval_loss",
     remove_unused_columns=False,
     max_grad_norm=1.0,                      # 梯度裁剪
+    deepspeed=DEEPSPEED_CONFIG if USE_DEEPSPEED else None,
 )
 
 loss_callback = LossLoggingCallback()

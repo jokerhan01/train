@@ -1,197 +1,143 @@
 import os
-import torch
+import shutil
+import subprocess
+from pathlib import Path
+
 import pandas as pd
-import numpy as np
-import random
-import re
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
-from datasets import Dataset
-from peft import PeftModel, LoraConfig, get_peft_model
-from trl import DPOTrainer, DPOConfig
-import matplotlib.pyplot as plt
 
 
-class LossLoggingCallback(TrainerCallback):
-    def __init__(self):
-        self.train_losses = []
-        self.eval_losses = []
-        self.steps = []
-        self.eval_steps = []
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("TMPDIR", "/public2/RenJinke/hanshankui/tmp")
+os.environ.setdefault("TRITON_CACHE_DIR", "/public2/RenJinke/hanshankui/triton_cache")
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/public2/RenJinke/hanshankui/torch_cache")
+os.environ.setdefault("DS_TRITON_AUTOTUNE", "0")
+os.environ.setdefault("TRITON_DISABLE", "1")
+os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
 
-    def on_log(self, args, state, control, logs=None, **kwargs):
-        if logs is not None:
-            if 'loss' in logs:
-                self.train_losses.append(logs['loss'])
-                self.steps.append(state.global_step)
-            if 'eval_loss' in logs:
-                self.eval_losses.append(logs['eval_loss'])
-                self.eval_steps.append(state.epoch)
+for cache_dir in (
+    os.environ["TMPDIR"],
+    os.environ["TRITON_CACHE_DIR"],
+    os.environ["TORCHINDUCTOR_CACHE_DIR"],
+):
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
 
 
-BASE_MODEL = "/public2/RenJinke/Qwen2.5-72B-Instruct"
-LORA_PATH = "/home/demo1/hanshankui/stage2_output"
-OUTPUT_DIR = "/home/demo1/hanshankui/stage3_output"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+MODEL_PATH = "/public2/RenJinke/hanshankui/stage2_output"
+DPO_DATASET_PATH = "/public2/RenJinke/hanshankui/hsk_data/dpo_dataset_stage2.parquet"
+OUTPUT_DIR = "/public2/RenJinke/hanshankui/stage3_output"
 
-BATCH_SIZE = 1          # 每张 GPU 的 batch size
+VAL_RATIO = 0.1
+SPLIT_SEED = 42
+
+TRAIN_BATCH_SIZE = 4
+MAX_LENGTH = 2048
 LEARNING_RATE = 5e-6
 BETA = 0.3
 EPOCHS = 2
+LORA_RANK = 8
+LORA_ALPHA = 16
+TARGET_MODULES = "[q_proj,v_proj]"
+CHAT_TEMPLATE_MARKERS = ("<|im_start|>", "<|start_header_id|>", "[INST]")
 
-# 构建 DPO 数据集
-def split_cot_into_steps(cot: str) -> list:
-    steps = []
-    patterns = [
-        (r"Decomposition[：:]?\s*(.*?)(?=Solving[：:]|Verification[：:]|Summary[：:]|$)", "Decomposition"),
-        (r"Solving[：:]?\s*(.*?)(?=Verification[：:]|Summary[：:]|$)", "Solving"),
-        (r"Verification[：:]?\s*(.*?)(?=Summary[：:]|$)", "Verification"),
-        (r"Summary[：:]?\s*(.*?)$", "Summary"),
+
+def get_nproc_per_node() -> int:
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    devices = [device.strip() for device in visible_devices.split(",") if device.strip()]
+    return len(devices) if devices else 1
+
+
+def prepare_train_val_files(dataset_path: str, output_dir: str) -> tuple[str, str]:
+    source_path = Path(dataset_path)
+    if not source_path.exists():
+        raise FileNotFoundError(
+            f"DPO 数据集不存在: {source_path}\n"
+            "请先运行 DPO_DATA.py 生成基于 stage2 模型采样的 prompt/chosen/rejected parquet。"
+        )
+
+    df = pd.read_parquet(source_path)
+    required_columns = ["prompt", "chosen", "rejected"]
+    missing_columns = set(required_columns) - set(df.columns)
+    if missing_columns:
+        raise KeyError(f"DPO 数据集缺少列: {sorted(missing_columns)}")
+    if df.empty:
+        raise ValueError(f"DPO 数据集为空: {source_path}")
+
+    df = df[required_columns].dropna().drop_duplicates().reset_index(drop=True)
+    if df.empty:
+        raise ValueError(f"DPO 数据集清洗后为空: {source_path}")
+    prompt_text = df["prompt"].astype(str)
+    if any(prompt_text.str.contains(marker, regex=False).any() for marker in CHAT_TEMPLATE_MARKERS):
+        raise ValueError(
+            "DPO 数据集里的 prompt 看起来已经包含 chat template 标记。\n"
+            "请用最新的 DPO_DATA.py 重新生成 parquet，避免 verl 再次套 chat template。"
+        )
+
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    shuffled = df.sample(frac=1.0, random_state=SPLIT_SEED).reset_index(drop=True)
+    val_size = max(1, int(len(shuffled) * VAL_RATIO))
+    if len(shuffled) == 1:
+        train_df = shuffled
+        val_df = shuffled
+    else:
+        val_df = shuffled.iloc[:val_size]
+        train_df = shuffled.iloc[val_size:]
+
+    train_path = output_path / "dpo_train.parquet"
+    val_path = output_path / "dpo_val.parquet"
+    train_df.to_parquet(train_path, index=False)
+    val_df.to_parquet(val_path, index=False)
+
+    print(f"verl DPO 训练集: {train_path} ({len(train_df)} 条)")
+    print(f"verl DPO 验证集: {val_path} ({len(val_df)} 条)")
+    return str(train_path), str(val_path)
+
+
+def build_verl_command(train_file: str, val_file: str) -> list[str]:
+    torchrun = shutil.which("torchrun") or "torchrun"
+    return [
+        torchrun,
+        f"--nproc_per_node={get_nproc_per_node()}",
+        "-m",
+        "verl.trainer.dpo_trainer",
+        f"model.path={MODEL_PATH}",
+        f"model.lora_rank={LORA_RANK}",
+        f"model.lora_alpha={LORA_ALPHA}",
+        f"model.target_modules={TARGET_MODULES}",
+        f"data.train_files={train_file}",
+        f"data.val_files={val_file}",
+        "data.prompt_key=prompt",
+        "data.chosen_key=chosen",
+        "data.rejected_key=rejected",
+        f"data.train_batch_size={TRAIN_BATCH_SIZE}",
+        f"data.max_length={MAX_LENGTH}",
+        "data.truncation=right",
+        "data.remove_invalid=True",
+        f"optim.lr={LEARNING_RATE}",
+        f"trainer.beta={BETA}",
+        "trainer.loss_type=sigmoid",
+        f"trainer.total_epochs={EPOCHS}",
+        "trainer.logger=[console]",
+        "trainer.project_name=cot",
+        "trainer.experiment_name=stage3_verl_dpo",
+        f"trainer.default_local_dir={OUTPUT_DIR}",
+        "trainer.resume_mode=auto",
+        "trainer.save_freq=-1",
+        "trainer.test_freq=1",
     ]
-    for pat, _ in patterns:
-        m = re.search(pat, cot, re.DOTALL | re.IGNORECASE)
-        if m:
-            steps.append(m.group(1).strip())
-        else:
-            steps.append("")
-    while len(steps) < 4:
-        steps.append("")
-    return steps[:4]
-
-def build_shuffled_cot(cot: str) -> str:
-    steps = split_cot_into_steps(cot)
-    if len(steps) != 4:
-        return cot
-    shuffled = steps.copy()
-    random.shuffle(shuffled)
-    return f"Decomposition: {shuffled[0]}\nSolving: {shuffled[1]}\nVerification: {shuffled[2]}\nSummary: {shuffled[3]}"
-
-def build_dpo_dataset(correct_cot_path, error_cot_path, output_csv_path, max_pairs=3000):
-    df_correct = pd.read_parquet(correct_cot_path)
-    df_error = pd.read_excel(error_cot_path)
-
-    pos_pool = df_correct[['question', 'original_cot']].drop_duplicates().reset_index(drop=True)
-    neg_core = df_error[['question', 'error_cot']].drop_duplicates().reset_index(drop=True)
-
-    pairs = []
-    core_grouped = neg_core.groupby('question').first().reset_index()
-    for _, row in core_grouped.iterrows():
-        question = row['question']
-        chosen = pos_pool[pos_pool['question'] == question]['original_cot'].values
-        if len(chosen) == 0:
-            continue
-        pairs.append({'prompt': question, 'chosen': chosen[0], 'rejected': row['error_cot']})
-
-    for _, row in pos_pool.iterrows():
-        question = row['question']
-        chosen_cot = row['original_cot']
-        shuffled_cot = build_shuffled_cot(chosen_cot)
-        if shuffled_cot != chosen_cot:
-            pairs.append({'prompt': question, 'chosen': chosen_cot, 'rejected': shuffled_cot})
-
-    if len(pairs) > max_pairs:
-        pairs = random.sample(pairs, max_pairs)
-    print(f"构建了 {len(pairs)} 个 DPO 偏好对")
-
-    df_pairs = pd.DataFrame(pairs)
-    df_pairs.to_csv(output_csv_path, index=False)
-    print(f"DPO 数据集已保存至 {output_csv_path}")
-    return Dataset.from_pandas(df_pairs[['prompt', 'chosen', 'rejected']])
-
-# 加载或构建数据集
-csv_path = os.path.join(OUTPUT_DIR, "dpo_train.csv")
-if os.path.exists(csv_path):
-    print(f"加载已有 DPO 数据集: {csv_path}")
-    df = pd.read_csv(csv_path)
-    full_dataset = Dataset.from_pandas(df[['prompt', 'chosen', 'rejected']])
-else:
-    correct_cot_path = "/home/demo1/hanshankui/qwen_cot_alpha_output/gsm8k_cot_with_weights.parquet"
-    error_cot_path = "/home/demo1/hanshankui/qwen_cot_alpha_output/cot_error_with_weights.xlsx"
-    full_dataset = build_dpo_dataset(correct_cot_path, error_cot_path, csv_path, max_pairs=3000)
-
-# 划分训练/验证集
-dataset_dict = full_dataset.train_test_split(test_size=0.1, seed=42)
-train_dataset = dataset_dict["train"]
-eval_dataset = dataset_dict["test"]
-print(f"训练样本数：{len(train_dataset)}，验证样本数：{len(eval_dataset)}")
-
-tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, trust_remote_code=True)
-tokenizer.pad_token = tokenizer.eos_token
-tokenizer.padding_side = "left"      # DPO 训练通常需要 left padding
-
-# 不再手动设置 device_map 和 max_memory，DeepSpeed 会接管
-model = AutoModelForCausalLM.from_pretrained(
-    BASE_MODEL,
-    torch_dtype=torch.bfloat16,
-    trust_remote_code=True,
-    use_cache=False,                 # 训练时关闭 KV cache
-)
-model = PeftModel.from_pretrained(model, LORA_PATH)
-model = model.merge_and_unload()
-
-# 添加 LoRA
-lora_config = LoraConfig(
-    task_type="CAUSAL_LM",
-    r=8,
-    lora_alpha=16,
-    target_modules=["q_proj", "v_proj"],
-)
-model = get_peft_model(model, lora_config)
-
-# 启用梯度检查点（节省显存）
-model.gradient_checkpointing_enable()
-
-dpo_config = DPOConfig(
-    output_dir=OUTPUT_DIR,
-    per_device_train_batch_size=BATCH_SIZE,
-    per_device_eval_batch_size=BATCH_SIZE,
-    learning_rate=LEARNING_RATE,
-    num_train_epochs=EPOCHS,
-    beta=BETA,
-    logging_steps=10,
-    save_strategy="epoch",
-    evaluation_strategy="epoch",
-    bf16=True,
-    report_to="none",
-    load_best_model_at_end=True,
-    metric_for_best_model="eval_loss",
-    deepspeed="./ds_config_stage3.json",   # 指定 DeepSpeed 配置
-)
-
-loss_callback = LossLoggingCallback()
-
-dpo_trainer = DPOTrainer(
-    model=model,
-    ref_model=None,                 # 使用隐式参考模型
-    args=dpo_config,
-    train_dataset=train_dataset,
-    eval_dataset=eval_dataset,
-    tokenizer=tokenizer,
-    callbacks=[loss_callback],
-)
-
-# 开始训练
-dpo_trainer.train()
 
 
-if loss_callback.train_losses and loss_callback.eval_losses:
-    plt.figure(figsize=(10, 6))
-    plt.plot(loss_callback.steps, loss_callback.train_losses, label='Train Loss', alpha=0.7)
-    total_steps = dpo_trainer.state.max_steps
-    steps_per_epoch = total_steps / EPOCHS
-    eval_steps_pos = [int(s * steps_per_epoch) for s in loss_callback.eval_steps]
-    plt.plot(eval_steps_pos, loss_callback.eval_losses, marker='s', label='Validation Loss', linewidth=2)
-    plt.xlabel('Global Steps')
-    plt.ylabel('Loss')
-    plt.title('Stage 3 DPO Training and Validation Loss')
-    plt.legend()
-    plt.grid(True)
-    plt.savefig(os.path.join(OUTPUT_DIR, 'loss_curve.png'))
-    plt.close()
-    print("损失曲线已保存至", os.path.join(OUTPUT_DIR, 'loss_curve.png'))
-else:
-    print("未捕获到损失值，请检查日志输出。")
+def main() -> None:
+    train_file, val_file = prepare_train_val_files(DPO_DATASET_PATH, OUTPUT_DIR)
+    command = build_verl_command(train_file, val_file)
+
+    print("启动 verl DPO 训练命令:")
+    print(" ".join(command))
+    subprocess.run(command, check=True)
+    print(f"阶段三 verl DPO 训练完成，checkpoint 保存至 {OUTPUT_DIR}")
 
 
-model.save_pretrained(OUTPUT_DIR)
-tokenizer.save_pretrained(OUTPUT_DIR)
-print(f"阶段三 DPO 训练完成，模型保存至 {OUTPUT_DIR}")
+if __name__ == "__main__":
+    main()

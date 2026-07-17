@@ -1,12 +1,14 @@
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "4,5,6,7"
-os.environ["TMPDIR"] = "/public2/RenJinke/hanshankui/tmp"
-os.environ["TRITON_CACHE_DIR"] = "/public2/RenJinke/hanshankui/triton_cache"
-os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/public2/RenJinke/hanshankui/torch_cache"
-os.environ["DS_TRITON_AUTOTUNE"] = "0"
-os.environ["TRITON_DISABLE"] = "1"
-os.environ["TORCHINDUCTOR_DISABLE"] = "1"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+import sys
+from pathlib import Path
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+os.environ.setdefault("TMPDIR", "/public2/RenJinke/hanshankui/tmp")
+os.environ.setdefault("TRITON_CACHE_DIR", "/public2/RenJinke/hanshankui/triton_cache")
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/public2/RenJinke/hanshankui/torch_cache")
+os.environ.setdefault("DS_TRITON_AUTOTUNE", "0")
+os.environ.setdefault("TRITON_DISABLE", "1")
+os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 
@@ -33,6 +35,12 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import json
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from train.stage_2_utils import align_token_weights_to_shift_labels
+
 
 class LossLoggingCallback(TrainerCallback):
     def __init__(self):
@@ -54,6 +62,8 @@ class LossLoggingCallback(TrainerCallback):
 BASE_MODEL = "/public2/RenJinke/hanshankui/stage1_output"
 OUTPUT_DIR = "/public2/RenJinke/hanshankui/stage2_output"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+USE_DEEPSPEED = os.environ.get("USE_DEEPSPEED", "").strip().lower() in {"1", "true", "yes", "on"}
+DEEPSPEED_CONFIG = os.environ.get("DEEPSPEED_CONFIG", str(PROJECT_ROOT / "ds_config_stage2_fp16.json"))
 
 
 BATCH_SIZE = 2             
@@ -69,6 +79,8 @@ LAMBDA_TOP = 0.4
 
 
 MAX_LEN = 1536             
+BF16_ENABLED = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+MODEL_DTYPE = torch.bfloat16 if BF16_ENABLED else torch.float16 if torch.cuda.is_available() else torch.float32
 
 
 df_cot = pd.read_csv("/public2/RenJinke/hanshankui/qwen_cot_alpha_output/lpd_token_weights_10000.csv")
@@ -270,7 +282,7 @@ class Stage2Trainer(Trainer):
         # 标准语言模型损失（加权，仅 CoT 部分）
         shift_logits = logits[..., :-1, :].contiguous()
         shift_labels = labels[..., 1:].contiguous()
-        shift_weights = inputs["token_weights"][..., :-1].contiguous()
+        shift_weights = align_token_weights_to_shift_labels(inputs["token_weights"])
         loss_fct = nn.CrossEntropyLoss(reduction='none')
         per_token_loss = loss_fct(
             shift_logits.view(-1, shift_logits.size(-1)),
@@ -306,14 +318,17 @@ class Stage2Trainer(Trainer):
         return total_loss
 
 
-model = AutoModelForCausalLM.from_pretrained(
-    BASE_MODEL,
-    torch_dtype=torch.bfloat16,
-    trust_remote_code=True,
-    use_cache=False,                 
-    device_map="auto",
-    max_memory={i: "40GB" for i in range(4)},  
-)
+model_kwargs = {
+    "torch_dtype": MODEL_DTYPE,
+    "trust_remote_code": True,
+    "use_cache": False,
+}
+if not USE_DEEPSPEED:
+    model_kwargs.update({
+        "device_map": "auto",
+        "max_memory": {i: "40GB" for i in range(4)},
+    })
+model = AutoModelForCausalLM.from_pretrained(BASE_MODEL, **model_kwargs)
 model.gradient_checkpointing_enable()   
 
 
@@ -335,8 +350,8 @@ training_args = TrainingArguments(
     logging_steps=100,
     save_strategy="epoch",
     eval_strategy="epoch",
-    fp16=False,
-    bf16=True,
+    fp16=torch.cuda.is_available() and not BF16_ENABLED,
+    bf16=BF16_ENABLED,
     report_to="none",
     load_best_model_at_end=True,
     metric_for_best_model="eval_loss",
@@ -344,6 +359,7 @@ training_args = TrainingArguments(
     dataloader_num_workers=0,   
     max_grad_norm=MAX_GRAD_NORM,
     save_total_limit=2,          
+    deepspeed=DEEPSPEED_CONFIG if USE_DEEPSPEED else None,
 )
 
 loss_callback = LossLoggingCallback()

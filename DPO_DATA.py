@@ -1,14 +1,16 @@
 import os
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "4,5,6,7"
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0,1,2,3")
 
-import re
 import json
 import random
 import torch
 import pandas as pd
 from tqdm import tqdm
 from transformers import AutoTokenizer, AutoModelForCausalLM
+
+from answer_utils import extract_final_answer
+from vllm_utils import VLLMTextGenerator, is_vllm_enabled
 
 
 INPUT_CSV = "/public2/RenJinke/hanshankui/qwen_cot_alpha_output/lpd_token_weights_merged.csv"
@@ -21,6 +23,10 @@ MAX_NEW_TOKENS = 512
 TEMPERATURE = 0.7
 TOP_P = 0.9
 DO_SAMPLE = True
+USE_VLLM = is_vllm_enabled()
+VLLM_TENSOR_PARALLEL_SIZE = int(os.environ.get("VLLM_TENSOR_PARALLEL_SIZE", "0")) or None
+VLLM_GPU_MEMORY_UTILIZATION = float(os.environ.get("VLLM_GPU_MEMORY_UTILIZATION", "0.9"))
+VLLM_MAX_MODEL_LEN = int(os.environ.get("VLLM_MAX_MODEL_LEN", "0")) or None
 
 # 每个 question 最多保留的 (chosen, rejected) 对数
 MAX_PAIRS_PER_QUESTION = 4
@@ -36,10 +42,6 @@ SYSTEM_MESSAGE = (
     "Decomposition -> Solving -> Verification -> Summary, "
     "then output the final answer on a new line as 'Answer: <number>'."
 )
-
-# 严格匹配：只取 "Answer:" 后紧跟的整数（含负数）
-ANSWER_PATTERN = re.compile(r"Answer:\s*(-?\d+)")
-
 
 def build_user_content(question: str) -> str:
     return (
@@ -62,17 +64,14 @@ def build_prompt_with_chat_template(question: str, tokenizer) -> str:
     )
 
 
+def build_verl_prompt_content(question: str) -> str:
+    """Prompt content stored in DPO parquet; verl will apply the chat template."""
+    return SYSTEM_MESSAGE + "\n\n" + build_user_content(question)
+
+
 def extract_answer(text: str):
-    """严格从 'Answer: <number>' 中提取答案；找不到返回 None。"""
-    if not text:
-        return None
-    match = ANSWER_PATTERN.search(text)
-    if match is None:
-        return None
-    try:
-        return int(match.group(1))
-    except (ValueError, TypeError):
-        return None
+    """严格提取最后一行标记的 'Answer: <number>'；找不到返回 None。"""
+    return extract_final_answer(text)
 
 
 def is_answer_correct(generated_text: str, correct_answer) -> bool:
@@ -85,7 +84,7 @@ def is_answer_correct(generated_text: str, correct_answer) -> bool:
         return False
 
 
-def generate_responses_batch(model, tokenizer, prompts, num_generations=1):
+def generate_responses_batch_transformers(model, tokenizer, prompts, num_generations=1):
     """对每个 prompt 生成 num_generations 个回答；返回 List[List[str]]。"""
     expanded_prompts = []
     for p in prompts:
@@ -125,6 +124,20 @@ def generate_responses_batch(model, tokenizer, prompts, num_generations=1):
     return result
 
 
+def generate_responses_batch(generator, model, tokenizer, prompts, num_generations=1):
+    if generator is not None:
+        temperature = TEMPERATURE if DO_SAMPLE else 0.0
+        top_p = TOP_P if DO_SAMPLE else 1.0
+        return generator.generate(
+            prompts,
+            num_generations=num_generations,
+            max_new_tokens=MAX_NEW_TOKENS,
+            temperature=temperature,
+            top_p=top_p,
+        )
+    return generate_responses_batch_transformers(model, tokenizer, prompts, num_generations)
+
+
 def flush_to_parquet(pairs, out_path):
     if not pairs:
         return
@@ -142,16 +155,27 @@ def main():
     if eos is None:
         raise ValueError("tokenizer.eos_token is None")
 
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH,
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True,
-        device_map="auto",
-        max_memory={i: "40GB" for i in range(4)},
-        use_cache=True,
-    )
-    model.eval()
-    print("模型加载完成")
+    model = None
+    generator = None
+    if USE_VLLM:
+        generator = VLLMTextGenerator(
+            MODEL_PATH,
+            tensor_parallel_size=VLLM_TENSOR_PARALLEL_SIZE,
+            gpu_memory_utilization=VLLM_GPU_MEMORY_UTILIZATION,
+            max_model_len=VLLM_MAX_MODEL_LEN,
+        )
+        print("vLLM 模型加载完成")
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_PATH,
+            torch_dtype=torch.bfloat16,
+            trust_remote_code=True,
+            device_map="auto",
+            max_memory={i: "40GB" for i in range(4)},
+            use_cache=True,
+        )
+        model.eval()
+        print("Transformers 模型加载完成")
 
     print("读取原始 CSV...")
     df = pd.read_csv(INPUT_CSV)
@@ -189,6 +213,7 @@ def main():
             "question": row['question'],
             "correct_answer": ans,
             "chosen_text": chosen_text,
+            "train_prompt": build_verl_prompt_content(row['question']),
         })
 
     print(f"有效样本数: {len(valid_rows)} (跳过 NaN/空 {skipped_nan}, 跳过教师 CoT 答错 {skipped_teacher_wrong})")
@@ -209,10 +234,10 @@ def main():
         batch_rows = valid_rows[batch_start:batch_end]
 
         generated_batch = generate_responses_batch(
-            model, tokenizer, batch_prompts, NUM_GENERATIONS_PER_QUESTION
+            generator, model, tokenizer, batch_prompts, NUM_GENERATIONS_PER_QUESTION
         )
 
-        for prompt, row, gen_list in zip(batch_prompts, batch_rows, generated_batch):
+        for _generation_prompt, row, gen_list in zip(batch_prompts, batch_rows, generated_batch):
             correct_ans = row['correct_answer']
             teacher_chosen = row['chosen_text']
 
@@ -258,12 +283,13 @@ def main():
                 if c == r:
                     continue
                 all_dpo_pairs.append({
-                    "prompt": prompt,
+                    "prompt": row["train_prompt"],
                     "chosen": c,
                     "rejected": r,
                 })
 
-        torch.cuda.empty_cache()
+        if not USE_VLLM:
+            torch.cuda.empty_cache()
 
         # 增量保存，防止中途崩溃丢数据
         if (batch_idx + 1) % FLUSH_EVERY_N_BATCHES == 0:
@@ -304,6 +330,7 @@ def main():
         "max_pairs_per_question": MAX_PAIRS_PER_QUESTION,
         "min_rejected_chars": MIN_REJECTED_CHARS,
         "system_message": SYSTEM_MESSAGE,
+        "prompt_format": "raw instruction content for verl chat-template processing",
         "stats": {
             "valid_rows": len(valid_rows),
             "skipped_nan_or_empty": skipped_nan,

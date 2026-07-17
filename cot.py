@@ -41,6 +41,8 @@ model = AutoModelForCausalLM.from_pretrained(
 model.eval()
 print("模型加载完成")
 
+SYSTEM_MESSAGE = "You are a careful reasoning assistant."
+
 cot_prompt = """Follow these 4 rules and format your reasoning in exactly 4 labeled steps:
 1. Decomposition: break down the problem into sub-problems.
 2. Solving: solve step by step, showing intermediate conclusions.
@@ -56,12 +58,20 @@ IMPORTANT:
 Reasoning:"""
 
 
-def build_prompt(question):
-    return f"Question: {question}\n\n{cot_prompt}\n"
+def build_prompt(question, tokenizer):
+    messages = [
+        {"role": "system", "content": SYSTEM_MESSAGE},
+        {"role": "user", "content": f"Question: {question}\n\n{cot_prompt}"},
+    ]
+    return tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
 
 
 print("生成 CoT...")
-all_prompts = [build_prompt(q) for q in df['question'].tolist()]
+all_prompts = [build_prompt(q, tokenizer) for q in df['question'].tolist()]
 all_cots = [None] * len(df)
 
 for i in tqdm(range(0, len(all_prompts), GEN_BATCH_SIZE), desc="Generating CoTs"):
@@ -143,7 +153,7 @@ for idx, row in tqdm(df.iterrows(), total=len(df), desc="Computing LPD weights")
         continue
 
     cot = raw_cot
-    prompt = build_prompt(question)
+    prompt = build_prompt(question, tokenizer)
     prompt_ids = tokenizer(prompt, add_special_tokens=False)['input_ids']
     answer_text = f"\nAnswer: {correct_answer}"
     answer_ids = tokenizer(answer_text, add_special_tokens=False)['input_ids']
